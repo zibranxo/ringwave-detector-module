@@ -1,0 +1,14 @@
+model:
+  encoder: "facebook/wav2vec2-large-xlsr-53"  # Ablation: swap to "AI4Bharat/IndicWav2Vec"
+  n_prompts: 10
+  use_wavelet_prompts: false # Excluded from Phase 2a
+  hidden_size: 1024
+  aasist_channels: 64
+  use_cnn_frontend: false # Using Gram matrix from Phase 1
+
+training:
+  batch_size: 8
+  learning_rate: 0.001
+  epochs: 50
+  patience: 15
+  weight_decay: 1e-5
