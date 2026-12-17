@@ -328,7 +328,7 @@ The repository describes a planned evaluation protocol. The required genuine and
 | First authenticity score | < 5 s from speech start |
 | Score update frequency | Every 1–2 s |
 | Stage 1 flag rate | ~7–10% of windows → Stage 2 |
-| GPU compute reduction | ~90% vs. single-stage GPU |
+| GPU compute reduction | 85% compute-cost reduction for live calling systems |
 
 ---
 
