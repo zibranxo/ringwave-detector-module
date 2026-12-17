@@ -9,8 +9,8 @@
 <h1 align="center">🔊 RingWave — Deepfake Detection Module</h1>
 
 <p align="center">
-  <strong>Real-time, two-stage cascade audio deepfake detector for live voice calls.</strong><br/>
-  Built for the <a href="#">RingWave</a> internet audio calling platform — protecting users against AI voice cloning, impersonation fraud, and synthetic speech attacks during live conversations.
+  <strong>Research prototype for a two-stage audio deepfake detection pipeline.</strong><br/>
+  This repository contains model, preprocessing, training, and inference components; it does not include a live calling platform.
 </p>
 
 <p align="center">
@@ -27,9 +27,7 @@
 
 ## 🎯 What is RingWave?
 
-**RingWave** is a next-generation internet audio calling platform (Android + Web) that combines real-time voice communication over WebRTC with an AI-powered voice authenticity layer. During every call, each participant's audio stream is continuously analyzed by a server-side deepfake detection engine that surfaces live authenticity scores — classified as **Likely Real**, **Suspicious**, or **Likely Synthetic** — directly in the call UI.
-
-This repository contains the **Deepfake Detection Module** — the core AI engine that powers RingWave's voice verification. It is designed as a standalone, modular Python package that integrates into RingWave's backend infrastructure via a message queue (RabbitMQ/Redis).
+This repository explores an audio spoof-detection module intended for a proposed calling product. It includes preprocessing, an LFCC-LCNN screening model, an XLSR/AASIST verifier, training scaffolding, and a call-session aggregation component. The Android/Web calling platform, media-server integration, message queue, and client UI described in the design diagrams are not included here.
 
 ### The Problem
 
@@ -40,13 +38,13 @@ Voice cloning technology is now widely accessible. An attacker can clone a targe
 - 🎭 **Fake customer support** calls using cloned brand voices
 - 🔓 **Identity theft** through synthesized speech in verification calls
 
-**No mainstream calling application provides a mechanism to identify synthetic voices during a live call.** RingWave changes that.
+This is a research prototype for that use case; it does not establish how commercial calling apps handle synthetic voice detection.
 
 ---
 
 ## 🏗 Architecture Overview
 
-The detection module runs **entirely server-side** within RingWave's infrastructure. Audio is tapped from the SFU media server, analyzed in real-time, and scores are pushed back to clients via Socket.io — the audio stream itself is never stored.
+The following diagram is a proposed integration architecture. This repository does not include an SFU audio tap, Socket.io client updates, or a deployed service, so it does not establish live-call latency or audio-retention behavior.
 
 ```mermaid
 flowchart TB
@@ -91,7 +89,7 @@ flowchart TB
 
 ## ⚡ Two-Stage Cascade
 
-The core innovation is a **cost-optimized two-stage cascade** that cuts GPU compute by ~90%. A lightweight CPU filter screens 100% of audio, routing only the ~5–10% of suspicious windows to a heavyweight GPU verifier.
+The two-stage design is intended to reduce GPU work by routing only windows flagged by the CPU stage to the GPU verifier. The ~5–10% routing rate and ~90% compute reduction are design estimates, not measured results; dataset acquisition and end-to-end evaluation remain incomplete.
 
 ```mermaid
 flowchart TD
@@ -305,11 +303,9 @@ data/
 
 ---
 
-## 📊 Evaluation
+## 📊 Evaluation plan
 
-### Metrics
-
-The evaluation protocol reports metrics **disaggregated** — never a single blended number:
+The repository describes a planned evaluation protocol. The required genuine and synthetic speech datasets have not been acquired here, so no held-out-set accuracy or generalization result is reported.
 
 | Dimension | Breakdown |
 |---|---|
@@ -321,7 +317,7 @@ The evaluation protocol reports metrics **disaggregated** — never a single ble
 
 **Generalization test:** The held-out test set contains fakes from at least one generator **not used during training** — this is what measures generalization rather than memorization.
 
-### Performance Targets
+### Performance targets (not benchmark results)
 
 | Metric | Target |
 |---|---|
@@ -338,11 +334,7 @@ The evaluation protocol reports metrics **disaggregated** — never a single ble
 
 ## 🔐 Security & Privacy
 
-- **Zero audio storage.** Call audio is analyzed in-memory and never written to disk. Only score metadata and timestamps are persisted in detection logs.
-- **DTLS-SRTP** encrypted media transport (WebRTC standard).
-- **WSS/HTTPS** for all signaling and API traffic.
-- **Indian DPDP Act 2023** compliance — explicit user consent for voice stream analysis at registration.
-- **Shadow sampling** (1% random `clear` windows → Stage 2) for continuous false-negative monitoring without storing audio.
+This repository does not implement a calling service, audio-retention policy, or user-consent flow. Privacy, transport security, and legal compliance must be assessed in the product that integrates this prototype.
 
 ---
 
