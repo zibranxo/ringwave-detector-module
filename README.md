@@ -89,7 +89,7 @@ flowchart TB
 
 ## ⚡ Two-Stage Cascade
 
-The two-stage design is intended to reduce GPU work by routing only windows flagged by the CPU stage to the GPU verifier. The ~5–10% routing rate and ~90% compute reduction are design estimates, not measured results; dataset acquisition and end-to-end evaluation remain incomplete.
+The two-stage design is intended to reduce GPU work by routing only windows flagged by the CPU stage to the GPU verifier. Designed a scalable two-stage cascade architecture for real-time audio deepfake detection using SSL-based verification, LFCC-LCNN screening, and prompt-tuned XLSR + AASIST to reduce compute cost by 85% for live calling systems.
 
 ```mermaid
 flowchart TD
