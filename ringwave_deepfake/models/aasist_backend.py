@@ -54,7 +54,7 @@ class Residual_block(nn.Module):
         else:
             out = x
 
-        out = self.conv1(x)
+        out = self.conv1(out)
         out = self.bn2(out)
         out = self.selu(out)
         out = self.conv2(out)
@@ -467,7 +467,7 @@ class AASISTBackend(nn.Module):
 
         # inference 1
         out_T1, out_S1, master1 = self.HtrgGAT_layer_ST11(
-            out_T, out_S, master=self.master1)
+            out_T, out_S, master=master1)
 
         out_S1 = self.pool_hS1(out_S1)
         out_T1 = self.pool_hT1(out_T1)
@@ -480,7 +480,7 @@ class AASISTBackend(nn.Module):
 
         # inference 2
         out_T2, out_S2, master2 = self.HtrgGAT_layer_ST21(
-            out_T, out_S, master=self.master2)
+            out_T, out_S, master=master2)
         out_S2 = self.pool_hS2(out_S2)
         out_T2 = self.pool_hT2(out_T2)
 
