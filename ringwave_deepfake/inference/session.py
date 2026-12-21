@@ -8,6 +8,7 @@ class WindowVerdict:
     stage: int          # 1 or 2
     label: str          # "clear" | "verified-genuine" | "verified-fake"
     score: float
+    shadow: bool = False  # True when cleared by Stage 1 and shadow-sampled by Stage 2
 
 class CallSession:
     def __init__(self, call_id: str, debounce_window_s: float = 10.0,
@@ -19,9 +20,14 @@ class CallSession:
         self.debounce_count = debounce_count
         self.high_confidence = high_confidence
         self.alert_fired = False
+        self.stats = None
 
     def record(self, v: WindowVerdict):
         self.log.append(v)
+        # Shadow verdicts are strictly for offline Stage 1 false-negative monitoring
+        # and do not mutate live in-call alert state.
+        if v.shadow:
+            return
         if v.label == "verified-fake":
             self.recent_fakes.append(v)
             cutoff = v.end_s - self.debounce_window_s
@@ -30,6 +36,10 @@ class CallSession:
             if (len(self.recent_fakes) >= self.debounce_count
                     or v.score > self.high_confidence):
                 self._fire_live_alert(v)
+
+    @property
+    def shadow_verdicts(self) -> list[WindowVerdict]:
+        return [v for v in self.log if v.shadow]
 
     def _fire_live_alert(self, trigger: WindowVerdict):
         if not self.alert_fired:
@@ -44,4 +54,4 @@ class CallSession:
         short spliced fake diluted into a 'mostly real' average is exactly
         the partial-deepfake failure mode every source document (correctly)
         warns about."""
-        return "fake" if any(v.label == "verified-fake" for v in self.log) else "genuine"
+        return "fake" if any((not v.shadow) and v.label == "verified-fake" for v in self.log) else "genuine"
