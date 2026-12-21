@@ -19,7 +19,7 @@
   <a href="#-project-structure">Structure</a> •
   <a href="#-getting-started">Getting Started</a> •
   <a href="#-training">Training</a> •
-  <a href="#-evaluation">Evaluation</a> •
+  <a href="#-evaluation--cost-model">Evaluation &amp; Cost</a> •
   <a href="#-roadmap">Roadmap</a>
 </p>
 
@@ -129,17 +129,17 @@ The **gatekeeper**. Runs on every window of every call on CPU. Its only job: alm
 | **Model** | LCNN with Max-Feature-Map (MFM) activation |
 | **Parameters** | 243,313 (measured from code) |
 | **MACs / FLOPs (4s)** | 406.5M MACs / 813.1M FLOPs |
-| **Inference** | < 5–15 ms per 4s window (CPU) |
+| **Inference** | < 5–15 ms per 4s window (CPU — target, pending benchmark) |
 | **Threshold** | τ₁ = 0.05 (runtime-configurable, targets ~7–10% flag rate) |
 | **Loss** | BCEWithLogitsLoss with pos_weight class balancing |
 
 ### Stage 2 — High-Precision GPU Verifier (XLSR-53 + AASIST)
 
-The **expert**. Only sees the ~5–10% of windows that Stage 1 flags as suspicious.
+The **expert**. Only sees the ~7–12% of active-speech windows that Stage 1 flags as suspicious (plus a 1% shadow-sampling lane for offline false-negative monitoring).
 
 | Property | Value |
 |---|---|
-| **Encoder** | Frozen Wav2Vec2-XLSR-53 (300M params) with Deep Prompt Tuning |
+| **Encoder** | Frozen Wav2Vec2-XLSR-53 (315.4M params) with Deep Prompt Tuning |
 | **Ablation Target** | AI4Bharat IndicWav2Vec (40 Indian languages, MIT-licensed) |
 | **Prompt Tuning** | 10 learnable continuous vectors per layer (`24×10×1024` = 245,760 params), prepended via pre-hook and **stripped via post-hook** at every layer (VPT-deep pattern) |
 | **Backend** | AASIST graph-attention network (GAT + HtrgGAT + readout pooling, 89,255 params) |
@@ -151,7 +151,7 @@ The **expert**. Only sees the ~5–10% of windows that Stage 1 flags as suspicio
 
 > **How deep prompt tuning interacts with XLS-R and AASIST:** At each of the 24 frozen transformer layers in XLSR-53, a forward pre-hook prepends 10 learnable continuous vectors to the audio sequence `(B, T, 1024) → (B, 10 + T, 1024)` and extends the 4D attention mask so prompt tokens attend only to valid audio keys. Self-attention lets audio frames interact with the task-specific prompts inside each layer. A forward post-hook then strips those 10 tokens back off before the next layer, so sequence length stays `T`. Only the frame-level audio hidden states leave XLS-R, pass through the linear adapter (`1024 → 64`), and enter AASIST's dual spectro-temporal graph attention. The frozen XLSR-53 backbone is locked in `.eval()` mode even during training so dropout never drifts.
 
-> **Critical architectural fix (Phase 1):** The AASIST backend receives the full frame-level hidden-state sequence from the SSL encoder, not a single pooled vector. This preserves the temporal graph structure that AASIST's dual spectro-temporal attention was designed to exploit. The spectral branch uses an L2-normalized Gram matrix instead of a CNN front-end, providing permutation-invariant channel-correlation features. Both decisions were validated with gradient-isolation tests confirming zero gradient leakage into padded regions.
+> **Critical architectural choices:** The AASIST backend receives the full frame-level hidden-state sequence from the SSL encoder rather than a single pooled vector, preserving the temporal graph structure AASIST's dual attention was designed for. The spectral branch uses an L2-normalized Gram matrix instead of a CNN front-end, providing permutation-invariant channel-correlation features. Both mask alignment (after prompt stripping) and frozen-backbone gradient isolation are covered by offline unit tests in `tests/test_stage2_regressions.py`.
 
 ---
 
@@ -177,13 +177,16 @@ The detection module doesn't just classify windows — it manages the full lifec
 | **Forensic log** | Append-only. Every window, every verdict, every score. Never debounced. |
 | **Live alert** | ≥ 2 `verified-fake` windows in rolling 10 s **OR** single score > 0.9 |
 | **Call-level verdict** | Any single `verified-fake` window → entire call flagged (no averaging) |
-| **Shadow sampling** | 1% of `clear` windows randomly routed to Stage 2 for FN monitoring |
+| **Shadow sampling** | Configurable (`shadow_sample_rate=0.01` default) lane routing cleared windows to Stage 2 tagged `shadow=True` — logged for FN monitoring, never triggers live alerts |
 
 ---
 
 ## 📂 Project Structure
 
 ```
+configs/
+└── stage2.yaml                 # Encoder choice, prompt count, training hyperparameters
+
 ringwave_deepfake/
 ├── audio/
 │   ├── vad.py                  # WebRTC VAD wrapper — 30ms frame speech detection
@@ -192,16 +195,16 @@ ringwave_deepfake/
 │
 ├── models/
 │   ├── mfm.py                  # Max-Feature-Map activation (channel-wise competitive max)
-│   ├── stage1_lcnn.py          # Stage1LCNN — LFCC-fed LCNN classifier
-│   ├── stage2_encoder.py       # PromptedEncoder — frozen XLSR-53 with deep prompt tuning
-│   ├── stage2_verifier.py      # Stage2Verifier — encoder + adapter + AASIST, with mask handling
-│   ├── aasist_backend.py       # Full AASIST backend — GAT, HtrgGAT, Pool layers (vendored)
-│   └── aasist_backend_impl.py  # AASIST graph layer implementations
+│   ├── stage1_lcnn.py          # Stage1LCNN — LFCC-fed LCNN classifier (243,313 params)
+│   ├── stage2_encoder.py       # PromptedEncoder — frozen XLSR-53 with VPT-deep hooks
+│   ├── stage2_verifier.py      # Stage2Verifier — encoder + adapter + AASIST + mask fix
+│   ├── aasist_backend.py       # AASIST graph-attention backend (Gram + CNN front-end modes)
+│   └── aasist_backend_impl.py  # Alternative AASIST backend implementation
 │
 ├── training/
-│   ├── train_stage2.py         # Stage 2 training loop with encoder ablation support
+│   ├── train_stage2.py         # Stage 2 training loop (EER/FAR/FRR tracking, pos_weight)
 │   ├── datasets.py             # PyTorch Dataset/DataLoader with variable-length collation
-│   └── losses.py               # BCE loss (OC-Softmax reserved for Phase 2b)
+│   └── losses.py               # BCEWithLogitsLoss (OC-Softmax reserved for Phase 2b)
 │
 ├── benchmarks/
 │   └── cost_model.py           # Exact params, MACs/FLOPs, and cascade cost sensitivity
@@ -210,12 +213,17 @@ ringwave_deepfake/
 │   ├── metrics.py              # Pure-NumPy EER, FAR, FRR, AUC, min-DCF, cascade metrics
 │   └── evaluate_cascade.py     # CLI for disaggregated language × condition × generator eval
 │
-├── inference/
-│   ├── pipeline.py             # End-to-end + shadow sampling + per-stage latency telemetry
-│   └── session.py              # CallSession aggregator — forensic log + debounced alerts
-│
-└── configs/
-    └── stage2.yaml             # Encoder choice, prompt count, training hyperparameters
+└── inference/
+    ├── pipeline.py             # End-to-end + shadow sampling + per-stage latency telemetry
+    └── session.py              # CallSession aggregator — forensic log + debounced alerts
+
+tests/
+├── test_stage2_regressions.py  # Offline VPT-deep mask alignment, frozen eval, AASIST tests
+├── test_cost_model.py          # Analytical cost model & sensitivity tests
+├── test_evaluation.py          # EER, FAR/FRR, min-DCF, and disaggregated eval tests
+├── test_pipeline_telemetry.py  # Shadow verdict isolation tests
+├── test_session.py             # Debounce & high-confidence alert tests
+└── test_stage1_backend.py      # Stage 1 LCNN shape & gradient tests
 ```
 
 ---
@@ -234,8 +242,8 @@ ringwave_deepfake/
 ### Installation
 
 ```bash
-git clone https://github.com/your-org/ringwave.git
-cd ringwave
+git clone https://github.com/zibranxo/ringwave-detector-module.git
+cd ringwave-detector-module
 
 # Create a virtual environment
 python -m venv .venv
@@ -243,7 +251,18 @@ python -m venv .venv
 # source .venv/bin/activate  # Linux/macOS
 
 # Install dependencies
-pip install torch torchaudio transformers webrtcvad-wheels pyyaml tqdm
+pip install -r requirements.txt
+pip install pyyaml tqdm numpy pytest
+```
+
+### Verify Offline (No GPU, No Downloads, No Training)
+
+```bash
+# Run offline unit & regression tests (17 tests)
+python -m pytest tests/test_stage2_regressions.py tests/test_cost_model.py tests/test_evaluation.py tests/test_pipeline_telemetry.py tests/test_session.py tests/test_stage1_backend.py -v
+
+# Reproduce exact parameter counts, MACs/FLOPs, and cascade cost sensitivity table
+python -m ringwave_deepfake.benchmarks.cost_model
 ```
 
 ### Quick Smoke Test
@@ -309,13 +328,25 @@ data/
     └── mlaad/          # MLAAD Hindi slice
 ```
 
-> **Note:** The genuine corpora (AI4Bharat Kathbath, IndicVoices, Shrutilipi) and synthetic corpus (MLAAD) are gated datasets on HuggingFace and require manual access requests. See the [data pipeline documentation](md/mine/ringwave_02_Technical_Specification_Document.md) for details.
+> **Note:** The genuine corpora (AI4Bharat Kathbath, IndicVoices, Shrutilipi) and synthetic corpus (MLAAD) are gated datasets on HuggingFace and require manual access requests. See [`ringwave-deepfake-architecture.md`](ringwave-deepfake-architecture.md) §9 for the Hindi/Indic data strategy.
 
 ---
 
-## 📊 Evaluation plan
+## 📊 Evaluation & Cost Model
 
-The repository describes a planned evaluation protocol. The required genuine and synthetic speech datasets have not been acquired here, so no held-out-set accuracy or generalization result is reported.
+### Status: Measured vs. Modeled vs. Pending
+
+| Category | Status | Source |
+|---|---|---|
+| Parameter counts (`Stage1LCNN`, prompts, adapter, `AASISTBackend`) | **Measured from code** | `benchmarks/cost_model.py` |
+| `Stage1LCNN`, adapter, and `AASISTBackend` MACs/FLOPs | **Measured from code** | `benchmarks/cost_model.py` |
+| XLSR-53 MACs/FLOPs & cascade cost reduction (%) | **Analytical estimate** | `benchmarks/cost_model.py` |
+| Offline regression tests (mask alignment, frozen eval, metrics, telemetry) | **Passing (17/17)** | `tests/` |
+| Held-out EER, FAR, FRR, AUC, min-DCF & GPU latency | **Pending data & GPU run** | `evaluation/evaluate_cascade.py` |
+
+The genuine and synthetic speech datasets have not been acquired yet, so **no held-out accuracy or generalization result is claimed here**.
+
+### Disaggregated Evaluation Protocol
 
 | Dimension | Breakdown |
 |---|---|
@@ -381,9 +412,9 @@ This repository does not implement a calling service, audio-retention policy, or
 
 ---
 
-## 🔌 Integration with RingWave Platform
+## 🔌 Proposed Integration with RingWave Platform (Not Included in This Repo)
 
-The detection module plugs into the broader RingWave architecture through a message queue interface:
+In the proposed full-platform design, the detection module plugs into a calling backend through a message queue interface:
 
 ```mermaid
 flowchart LR
@@ -456,9 +487,13 @@ Post-call, users can review a **score timeline chart** showing the full detectio
 ### Phase 2a — Hindi/Indic Data & Encoder Ablation 🔄
 > *Data pipeline + XLSR-53 vs. IndicWav2Vec comparison*
 
-- [x] Training loop with encoder ablation support
+- [x] Stage 2 training loop with encoder ablation, dynamic `pos_weight`, strict frozen-backbone checks, and validation EER/FAR/FRR/AUC checkpointing
 - [x] Dataset scaffolding and variable-length collation
-- [x] `stage2.yaml` configuration for encoder swap
+- [x] `configs/stage2.yaml` configuration for encoder swap
+- [x] Analytical param, MACs/FLOPs, and cascade cost model (`benchmarks/cost_model.py`)
+- [x] Pure-NumPy EER / FAR / FRR / AUC / min-DCF & disaggregated cascade evaluator (`evaluation/`)
+- [x] Shadow-sampling lane & per-stage latency telemetry (`inference/pipeline.py`)
+- [x] Offline regression tests (17 passing on CPU)
 - [ ] AI4Bharat corpora acquisition (Kathbath, IndicVoices, Shrutilipi)
 - [ ] MLAAD Hindi slice integration
 - [ ] Synthetic fake generation (XTTS-v2, Indic Parler-TTS, AI4Bharat TTS)
@@ -484,12 +519,9 @@ Post-call, users can review a **score timeline chart** showing the full detectio
 
 | Document | Description |
 |---|---|
-| [`ringwave-deepfake-architecture.md`](ringwave-deepfake-architecture.md) | Full architecture specification — the single source of truth |
-| [`md/mine/ringwave_01_PRD_*.md`](md/mine/ringwave_01_PRD_Product_Requirements_Document.md) | Product Requirements Document |
-| [`md/mine/ringwave_02_Technical_*.md`](md/mine/ringwave_02_Technical_Specification_Document.md) | Technical Specification |
-| [`md/mine/ringwave_03_UI_UX_*.md`](md/mine/ringwave_03_UI_UX_Design_Document.md) | UI/UX Design Document |
-| [`md/mine/ringwave_04_Project_Plan_*.md`](md/mine/ringwave_04_Project_Plan_Roadmap.md) | Project Plan & Roadmap |
-| [`md/mine/ringwave_05_Diagrams.md`](md/mine/ringwave_05_Diagrams.md) | System architecture & flow diagrams |
+| [`ringwave-deepfake-architecture.md`](ringwave-deepfake-architecture.md) | Full architecture specification — single source of truth in this repo |
+
+*(Product/UI design docs from the broader RingWave concept are kept outside this repository.)*
 
 ### Research Inputs
 
