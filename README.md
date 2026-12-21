@@ -89,7 +89,7 @@ flowchart TB
 
 ## ⚡ Two-Stage Cascade
 
-The two-stage design is intended to reduce GPU work by routing only windows flagged by the CPU stage to the GPU verifier. Designed a scalable two-stage cascade architecture for real-time audio deepfake detection using SSL-based verification, LFCC-LCNN screening, and prompt-tuned XLSR + AASIST to reduce compute cost by 85% for live calling systems.
+The two-stage design is intended to reduce GPU work by routing only windows flagged by the CPU stage (plus a 1% shadow-sampling lane) to the GPU verifier, targeting **~85–90% modeled GPU compute-cost reduction** vs. running Stage 2 on 100% of active speech (see [Analytical Cost & Complexity Model](#-analytical-cost--complexity-model) for exact assumptions and sensitivity sweep).
 
 ```mermaid
 flowchart TD
@@ -127,7 +127,8 @@ The **gatekeeper**. Runs on every window of every call on CPU. Its only job: alm
 |---|---|
 | **Features** | 60-dim LFCC + Δ + ΔΔ (3 channels, like RGB) |
 | **Model** | LCNN with Max-Feature-Map (MFM) activation |
-| **Parameters** | ~0.2–0.6M |
+| **Parameters** | 243,313 (measured from code) |
+| **MACs / FLOPs (4s)** | 406.5M MACs / 813.1M FLOPs |
 | **Inference** | < 5–15 ms per 4s window (CPU) |
 | **Threshold** | τ₁ = 0.05 (runtime-configurable, targets ~7–10% flag rate) |
 | **Loss** | BCEWithLogitsLoss with pos_weight class balancing |
@@ -140,13 +141,15 @@ The **expert**. Only sees the ~5–10% of windows that Stage 1 flags as suspicio
 |---|---|
 | **Encoder** | Frozen Wav2Vec2-XLSR-53 (300M params) with Deep Prompt Tuning |
 | **Ablation Target** | AI4Bharat IndicWav2Vec (40 Indian languages, MIT-licensed) |
-| **Prompt Tuning** | 10 learnable prompts injected at every transformer layer (VPT-deep pattern) |
-| **Backend** | AASIST graph-attention network (GAT + HtrgGAT + readout pooling) |
-| **Adapter** | Linear(1024 → 64) per-frame projection |
-| **AASIST Feed** | Full frame-level sequence `(B, 64, T)` — **not** a pooled vector |
+| **Prompt Tuning** | 10 learnable continuous vectors per layer (`24×10×1024` = 245,760 params), prepended via pre-hook and **stripped via post-hook** at every layer (VPT-deep pattern) |
+| **Backend** | AASIST graph-attention network (GAT + HtrgGAT + readout pooling, 89,255 params) |
+| **Adapter** | `Linear(1024 → 64)` per-frame projection (65,600 params) |
+| **AASIST Feed** | Full frame-level audio sequence `(B, 64, T)` — **no prompt tokens** and **not** a pooled vector |
 | **Spectral Branch** | L2-normalized channel-correlation Gram matrix (Phase 1 validated fix) |
-| **Inference** | ~30–100 ms per window (GPU, fp16) |
-| **Trainable params** | Prompts + adapter + AASIST head only (~458× fewer than full fine-tuning) |
+| **Inference** | ~30–100 ms per window (GPU, fp16 — target, pending GPU benchmark) |
+| **Trainable params** | **400,615** total (prompts + adapter + AASIST) vs. **315,438,720** frozen XLSR-53 (**787.4× fewer**; literature WPT reference reports ~458×) |
+
+> **How deep prompt tuning interacts with XLS-R and AASIST:** At each of the 24 frozen transformer layers in XLSR-53, a forward pre-hook prepends 10 learnable continuous vectors to the audio sequence `(B, T, 1024) → (B, 10 + T, 1024)` and extends the 4D attention mask so prompt tokens attend only to valid audio keys. Self-attention lets audio frames interact with the task-specific prompts inside each layer. A forward post-hook then strips those 10 tokens back off before the next layer, so sequence length stays `T`. Only the frame-level audio hidden states leave XLS-R, pass through the linear adapter (`1024 → 64`), and enter AASIST's dual spectro-temporal graph attention. The frozen XLSR-53 backbone is locked in `.eval()` mode even during training so dropout never drifts.
 
 > **Critical architectural fix (Phase 1):** The AASIST backend receives the full frame-level hidden-state sequence from the SSL encoder, not a single pooled vector. This preserves the temporal graph structure that AASIST's dual spectro-temporal attention was designed to exploit. The spectral branch uses an L2-normalized Gram matrix instead of a CNN front-end, providing permutation-invariant channel-correlation features. Both decisions were validated with gradient-isolation tests confirming zero gradient leakage into padded regions.
 
@@ -200,8 +203,15 @@ ringwave_deepfake/
 │   ├── datasets.py             # PyTorch Dataset/DataLoader with variable-length collation
 │   └── losses.py               # BCE loss (OC-Softmax reserved for Phase 2b)
 │
+├── benchmarks/
+│   └── cost_model.py           # Exact params, MACs/FLOPs, and cascade cost sensitivity
+│
+├── evaluation/
+│   ├── metrics.py              # Pure-NumPy EER, FAR, FRR, AUC, min-DCF, cascade metrics
+│   └── evaluate_cascade.py     # CLI for disaggregated language × condition × generator eval
+│
 ├── inference/
-│   ├── pipeline.py             # End-to-end: waveform → VAD → window → Stage 1 → Stage 2
+│   ├── pipeline.py             # End-to-end + shadow sampling + per-stage latency telemetry
 │   └── session.py              # CallSession aggregator — forensic log + debounced alerts
 │
 └── configs/
@@ -317,7 +327,40 @@ The repository describes a planned evaluation protocol. The required genuine and
 
 **Generalization test:** The held-out test set contains fakes from at least one generator **not used during training** — this is what measures generalization rather than memorization.
 
-### Performance targets (not benchmark results)
+### Analytical Cost & Complexity Model
+
+> **Transparency note:** Parameter and MAC/FLOP counts for Stage 1, the linear adapter, and AASIST are **measured directly from the PyTorch modules**. XLSR-53 MACs and cascade dollar savings below are **analytical projections** (not yet measured on a trained checkpoint or production traffic). Reproduce anytime with:
+> `python -m ringwave_deepfake.benchmarks.cost_model`
+
+| Module (4.0s window @ 16 kHz) | Params | MACs | FLOPs |
+|---|---:|---:|---:|
+| `Stage1LCNN` (CPU) | 243,313 | 406,539,600 | 813,079,200 |
+| `XLSR-53` Backbone (frozen) | 315,438,720 | 75,180,321,792 | 150,360,643,584 |
+| Deep Prompts (`24×10×1024`) | 245,760 | *(included above)* | *(included above)* |
+| Linear Adapter (`1024→64`) | 65,600 | 13,041,664 | 26,083,328 |
+| `AASISTBackend` (Gram) | 89,255 | 319,943,968 | 639,887,936 |
+
+- **Stage 2 / Stage 1 MACs ratio:** **185.7×** per 4s window
+- **Sensitivity sweep** (prevalence = 1.5%, Stage 1 recall = 99%, cost₂/cost₁ = 50×, 1% shadow sampling, autoscale-to-zero T4):
+
+| Stage 1 FPR | Routed to Stage 2 | Modeled Cost Reduction | Cascade $/1k min | Always-GPU $/1k min |
+|---:|---:|---:|---:|---:|
+| 5% | 7.35% | 90.84% | $0.0249 | $0.2849 |
+| 7% | 9.30% | 88.93% | $0.0305 | $0.2849 |
+| 10% | 12.22% | 86.06% | $0.0388 | $0.2849 |
+| 13% | 15.15% | 83.19% | $0.0472 | $0.2849 |
+| 15% | 17.10% | 81.28% | $0.0527 | $0.2849 |
+| 20% | 21.97% | 76.50% | $0.0666 | $0.2849 |
+
+### Evaluation Suite (Ready — Pending Phase 2a Training Data)
+
+Run disaggregated EER, FAR, FRR, ROC-AUC, min-DCF, and cascade routing metrics on any predictions CSV (`y_true, stage1_score, stage2_score[, language, condition, generator]`):
+
+```bash
+python -m ringwave_deepfake.evaluation.evaluate_cascade --csv preds.csv --tau1 0.05 --tau2 0.50 --out report.json
+```
+
+### Performance Targets (not benchmark results)
 
 | Metric | Target |
 |---|---|
@@ -328,7 +371,7 @@ The repository describes a planned evaluation protocol. The required genuine and
 | First authenticity score | < 5 s from speech start |
 | Score update frequency | Every 1–2 s |
 | Stage 1 flag rate | ~7–10% of windows → Stage 2 |
-| GPU compute reduction | 85% compute-cost reduction for live calling systems |
+| Modeled GPU compute reduction | ~85–90% vs. single-stage GPU (analytical target, see table above) |
 
 ---
 
@@ -469,7 +512,9 @@ The architecture was synthesized from four independent research reports, each in
 |---|---|---|
 | AASIST CNN front-end replaced by Gram matrix | Linear adapter output has no frequency-ordered structure; CNN's local-neighborhood prior is wrong for arbitrary channel ordering | Validated, Phase 1 |
 | Prompt query mask copies audio query mask | Prevents prompt tokens from attending to padded audio keys (gradient leak fix) | Validated, Phase 1 |
-| Output masking via `adaptive_avg_pool1d` | Prevents max-pooling from selecting non-zero padded outputs (positional embedding leak) | Validated, Phase 1 |
+| Output masking via `adaptive_avg_pool1d` | Zeroes padded frames directly against stripped audio length `seq.shape[1]` (fixed off-by-`n_prompts` mask-shift bug) | Validated, unit-tested |
+| `PromptedEncoder.train()` override | Keeps frozen XLSR-53 strictly in `.eval()` mode when `model.train()` is called during training | Validated, unit-tested |
+| `AASISTBackend` master-node & residual fixes | Passes batch-expanded `master1`/`master2` into `HtrgGAT_layer_ST11`/`ST21`; fixes `Residual_block.forward` passing `x` instead of `out` to `conv1` | Validated, unit-tested |
 
 ### Open Empirical Questions
 
